@@ -1,0 +1,12 @@
+{
+    "name": "extract-html-widget",
+    "module": "dist/index.js",
+    "devDependencies": {
+        "@types/bun": "latest"
+    },
+    "peerDependencies": {
+        "typescript": "^5.0.0",
+        "jsdom": "^23.0.1"
+    },
+    "type": "module"
+}
