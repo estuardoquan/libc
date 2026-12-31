@@ -1,129 +1,190 @@
+/*  rolexhound.c - filesystem event notify watchdog
+    Copyright (C) 2024 hoff.industries
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <https://www.gnu.org/licenses/>. */
+
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
-#include <stdbool.h>
 #include <stdint.h>
-#include <string.h>
+#include <stdbool.h>
+
 #include <signal.h>
+#include <unistd.h>
+#include <string.h>
 
 #include <sys/inotify.h>
+#include <libnotify/notify.h>
 
-#define BUFFSIZE 4096
+#define EXT_SUCCESS 0
+#define EXT_ERR_TOO_FEW_ARGS 1
+#define EXT_ERR_INIT_INOTIFY 2
+#define EXT_ERR_ADD_WATCH 3
+#define EXT_ERR_BASE_PATH_NULL 4
+#define EXT_ERR_READ_INOTIFY 5
+#define EXT_ERR_INIT_LIBNOTIFY 6
 
-#define INOTIFY_MASK IN_CREATE | IN_DELETE | IN_ACCESS | IN_CLOSE_WRITE | IN_MODIFY | IN_MOVE_SELF
+int IeventQueue = -1;
+int IeventDescriptor = -1;
 
-#define ERREXT(ERR_CODE, ERR_MSG) \
-  {                               \
-    fprintf(stderr, ERR_MSG);     \
-    exit(ERR_CODE);               \
-  }
+char *ProgramTitle = "rolexhound";
 
-#define SIGEXT                     \
-  signal(SIGABRT, sigext_handler); \
-  signal(SIGINT, sigext_handler);  \
-  signal(SIGTERM, sigext_handler);
+/* Catch shutdown signals so we can
+ * cleanup exit properly */
+void sig_shutdown_handler(int signal) {
+	int closeStatus;
 
-#define ERR_TOO_FEW_ARGS 1
-#define ERR_PATH_NULL 2
-#define ERR_FILENAME_NULL 3
-#define ERR_INOTIFY_INIT 4
-#define ERR_INOTIFY_WATCH 5
-#define ERR_READ_INOTIFY 6
+	printf("Exit signal received!\nclosing inotify descriptors...\n");
 
-int inotify_event_queue = -1;
-int inotify_event_status = -1;
+	// don't need to check if they're valid because
+	// the signal handlers are registered after they're created;
+	// we can assume they are set up correctly.
+	closeStatus = inotify_rm_watch(IeventQueue, IeventDescriptor);
+	if (closeStatus == -1) {
+		fprintf(stderr, "Error removing file from inotify watch!\n");
+	}
+	close(IeventQueue);
 
-void sigext_handler(int s);
-
-int main(int argc, char *argv[])
-{
-  if (argc < 2)
-    ERREXT(ERR_TOO_FEW_ARGS, "USAGE: watchd PATH\n");
-
-  const struct inotify_event *watchEvent;
-
-  char buffer[BUFFSIZE] = {0};
-
-  char *path = (char *)malloc(sizeof(char) * (strlen(argv[1]) + 1));
-
-  if (path == NULL)
-    ERREXT(ERR_PATH_NULL, "ERR getting path\n");
-
-  strcpy(path, argv[1]);
-
-  char *token = strtok(argv[1], "/");
-  char *tokens[] = {NULL};
-
-  int t_count = 0;
-  do
-    tokens[t_count++] = token;
-  while ((token = strtok(NULL, "/")) != NULL);
-
-  char *filename = NULL;
-
-  if ((filename = tokens[t_count - 1]) == NULL)
-    ERREXT(ERR_FILENAME_NULL, "ERR getting filename");
-
-  if ((inotify_event_queue = inotify_init()) < 0)
-    ERREXT(ERR_INOTIFY_INIT, "ERR initializing inotify instance\n")
-
-  if ((inotify_event_status = inotify_add_watch(inotify_event_queue, path, INOTIFY_MASK)) < 0)
-    ERREXT(ERR_INOTIFY_WATCH, "ERR adding inotify watch\n");
-
-  SIGEXT;
-
-  free(path);
-
-  while (true)
-  {
-    int read_len = -1;
-    if ((read_len = read(inotify_event_queue, buffer, BUFFSIZE)) < 0)
-      ERREXT(ERR_READ_INOTIFY, "ERR reading inotify instance\n");
-
-    for (char *buffer_ptr = buffer; buffer_ptr < buffer + read_len; buffer_ptr += sizeof(struct inotify_event) + watchEvent->len)
-    {
-      char *notification_message = NULL;
-
-      watchEvent = (const struct inotify_event *)buffer_ptr;
-
-      if (watchEvent->mask & IN_CREATE)
-        notification_message = "FILE created";
-
-      if (watchEvent->mask & IN_DELETE)
-        notification_message = "FILE deleted";
-
-      if (watchEvent->mask & IN_ACCESS)
-        notification_message = "FILE accessed";
-
-      if (watchEvent->mask & IN_CLOSE_WRITE)
-        notification_message = "FILE written and closed";
-
-      if (watchEvent->mask & IN_MODIFY)
-        notification_message = "FILE modified";
-
-      if (watchEvent->mask & IN_MOVE_SELF)
-        notification_message = "FILE moved";
-
-      if (notification_message == NULL)
-        continue;
-
-      printf("%s: %s\n", filename, notification_message);
-    }
-  }
+	notify_uninit();
+	exit(EXT_SUCCESS);
 }
 
-void sigext_handler(int s)
-{
-  int inotify_event_remove = -1;
+int main(int argc, char **argv) {
 
-  if ((inotify_event_remove = inotify_rm_watch(inotify_event_queue, inotify_event_status)) < 0)
-    fprintf(stderr, "ERR removing inotify watch\n");
-  else
-  {
-    printf("\nSIGNAL %i: Cleaning up...\n", s);
+	bool notifyInitStatus;
 
-    close(inotify_event_queue);
+	char buffer[4096];
 
-    exit(EXIT_SUCCESS);
-  }
+	char *token = NULL;
+	char *basePath = NULL;
+
+	char *notificationMessage = NULL;
+
+	int readLength = 0;
+
+	NotifyNotification *notifyHandle;
+
+	const struct inotify_event* watchEvent;
+
+	const uint32_t watch_flags = IN_CREATE | IN_DELETE |
+		IN_ACCESS | IN_CLOSE_WRITE | IN_MODIFY | IN_MOVE_SELF;
+
+	// argv[1] is the filename to watch
+	if (argc < 2) {
+		fprintf(stderr, "USAGE: %s PATH\n", ProgramTitle);
+		exit(EXT_ERR_TOO_FEW_ARGS);
+	}
+
+	notifyInitStatus = notify_init (ProgramTitle);
+
+	if (!notifyInitStatus) {
+		fprintf(stderr, "Error initialising with libnotify!\n");
+		exit(EXT_ERR_INIT_LIBNOTIFY);
+	}
+
+	IeventQueue = inotify_init();
+
+	if (IeventQueue == -1) {
+		fprintf(stderr, "Error initialising event queue!\n");
+		exit(EXT_ERR_INIT_INOTIFY);
+	}
+
+	IeventDescriptor = inotify_add_watch(IeventQueue, argv[1], watch_flags);
+
+	if (IeventDescriptor == -1) {
+		fprintf(stderr, "Error adding file to inotify watch!\n");
+		exit(EXT_ERR_ADD_WATCH);
+	}
+
+	// register signal handlers, note we
+	// have already checked all error states
+	signal(SIGABRT, sig_shutdown_handler);
+	signal(SIGINT, sig_shutdown_handler);
+	signal(SIGTERM, sig_shutdown_handler);
+
+	// strtok is destructive so make
+	// a copy for it to use instead
+	basePath = (char *)malloc(sizeof(char)*(strlen(argv[1]) + 1));
+	strcpy(basePath, argv[1]);
+
+	token = strtok(basePath, "/");
+	while (token != NULL) {
+		basePath = token;
+		token = strtok(NULL, "/");
+	}
+
+	if (basePath == NULL) {
+		fprintf(stderr, "Error getting base file path!\n");
+		exit(EXT_ERR_BASE_PATH_NULL);
+	}
+
+	// daemon main loop
+	while (true) {
+
+		// block on inotify event read
+		printf("Waiting for ievent...\n");
+		readLength = read(IeventQueue, buffer, sizeof(buffer));
+
+		if (readLength == -1) {
+			fprintf(stderr, "Error reading from inotify event!\n");
+			exit(EXT_ERR_READ_INOTIFY);
+		}
+
+		// one read could yield multiple events; loop through all
+		// kinda tricky to get at a glance but basically moves the pointer
+		// through the buffer according to the length of the inotify_event struct
+		// and the length of the previous inotify event data
+		for (char *buffPointer = buffer; buffPointer < buffer + readLength;
+			 buffPointer += sizeof(struct inotify_event) + watchEvent->len) {
+
+			notificationMessage = NULL;
+			watchEvent = (const struct inotify_event *) buffPointer;
+
+			if (watchEvent->mask & IN_CREATE) {
+				notificationMessage = "File created.\n";
+			}
+
+			if (watchEvent->mask & IN_DELETE) {
+				notificationMessage = "File deleted.\n";
+			}
+
+			if (watchEvent->mask & IN_ACCESS) {
+				notificationMessage = "File accessed.\n";
+			}
+
+			if (watchEvent->mask & IN_CLOSE_WRITE) {
+				notificationMessage = "File written and closed.\n";
+			}
+
+			if (watchEvent->mask & IN_MODIFY) {
+				notificationMessage = "File modified.\n";
+			}
+
+			if (watchEvent->mask & IN_MOVE_SELF) {
+				notificationMessage = "File moved.\n";
+			}
+
+			if (notificationMessage == NULL) {
+				continue;
+			}
+
+			notifyHandle = notify_notification_new(basePath, notificationMessage, "dialog-information");
+			if (notifyHandle == NULL) {
+				fprintf(stderr, "Got a null notify handle!\n");
+				continue;
+			}
+			notify_notification_set_urgency(notifyHandle, NOTIFY_URGENCY_CRITICAL);
+			notify_notification_show(notifyHandle, NULL);
+		}
+	}
 }
